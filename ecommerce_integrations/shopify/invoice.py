@@ -119,6 +119,15 @@ def _invoice_already_exists(so, shopify_order):
 
 
 def create_sales_invoice(shopify_order, setting, so):
+	# Who paid is read from Shopify when the order lists several payment methods
+	# (see sale_payment). Before the lock below: nobody should wait on a row lock
+	# while we wait for Shopify.
+	transactions = None
+	if cint(setting.sync_sales_invoice) and so.docstatus == 1 and not so.per_billed:
+		from ecommerce_integrations.shopify.sale_payment import transactions_if_needed
+
+		transactions = transactions_if_needed(shopify_order)
+
 	# Cheap checks first; the lock is taken only when an invoice is actually due.
 	if (
 		cint(setting.sync_sales_invoice)
@@ -184,15 +193,7 @@ def create_sales_invoice(shopify_order, setting, so):
 		sales_invoice.insert(ignore_mandatory=True)
 		sales_invoice.submit()
 		if sales_invoice.grand_total > 0:
-			# Get payment method from Shopify order
-			payment_gateway = get_payment_gateway(shopify_order)
-			make_payment_entry_against_sales_invoice(
-				sales_invoice,
-				setting,
-				posting_date,
-				payment_gateway,
-				gateways=get_payment_gateway_names(shopify_order),
-			)
+			make_sale_payments(sales_invoice, setting, posting_date, shopify_order, transactions)
 
 		if shopify_order.get("note"):
 			sales_invoice.add_comment(text=f"Order Note: {shopify_order.get('note')}")
@@ -209,13 +210,12 @@ def get_payment_gateway_names(shopify_order) -> list:
 
 
 def get_payment_gateway(shopify_order) -> str:
-	"""Primary payment gateway — the one the Mode of Payment is derived from.
+	"""First gateway Shopify lists for the order.
 
-	Shopify can report several gateways for one order (gift card + card, or
-	Shopify Payments + Klarna). ERPNext gets a single Payment Entry, so the whole
-	amount lands on the first gateway's account. That is an accounting error the
-	operator has to split by hand, which is why it is surfaced rather than logged
-	to a file nobody reads — see make_payment_entry_against_sales_invoice.
+	Not who paid: the list holds every gateway the customer tried, failed attempts
+	included, in the order tried. The Payment Entry is built from the order's
+	transactions instead (make_sale_payments, sale_payment.py); this stays for
+	callers that only want a label.
 	"""
 	payment_gateway_names = get_payment_gateway_names(shopify_order)
 	if not payment_gateway_names:
@@ -269,9 +269,38 @@ def get_mode_of_payment_account(mode_of_payment: str, company: str) -> str | Non
 	)
 
 
+def make_sale_payments(doc, setting, posting_date, shopify_order, transactions=None):
+	"""The receipt(s) of a paid Shopify invoice, on the account of the gateway that took the money.
+
+	One Payment Entry, or one per gateway when the payment really was split and every
+	part has an account of its own. See sale_payment.py for the cases.
+	"""
+	from ecommerce_integrations.shopify import sale_payment
+
+	karar = sale_payment.plan(get_payment_gateway_names(shopify_order), transactions, doc.grand_total)
+
+	if karar.get("split"):
+		for gateway, _amount in karar["split"]:
+			if not get_mode_of_payment_account(get_mode_of_payment(gateway, setting), doc.company):
+				karar = sale_payment.one_entry(
+					karar["split"], f"'{gateway}' has no account of its own (gift card, store credit or not mapped)."
+				)
+				break
+
+	for gateway, amount in karar["entries"]:
+		make_payment_entry_against_sales_invoice(
+			doc, setting, posting_date, gateway, amount=amount, note=karar.get("note")
+		)
+
+
 def make_payment_entry_against_sales_invoice(
-	doc, setting, posting_date=None, payment_gateway=None, gateways=None
+	doc, setting, posting_date=None, payment_gateway=None, gateways=None, amount=None, note=None
 ):
+	"""`amount` None: the whole open amount. `note`: put on the entry and in Error Log.
+
+	`gateways` is no longer read (the caller decides who paid); kept so an older
+	caller does not break.
+	"""
 	from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 
 	# Resolve the Mode of Payment *before* building the entry, so its account can
@@ -284,7 +313,9 @@ def make_payment_entry_against_sales_invoice(
 	mode_of_payment = get_mode_of_payment(payment_gateway, setting) if payment_gateway else None
 	bank_account = get_mode_of_payment_account(mode_of_payment, doc.company) or setting.cash_bank_account
 
-	payment_entry = get_payment_entry(doc.doctype, doc.name, bank_account=bank_account)
+	payment_entry = get_payment_entry(
+		doc.doctype, doc.name, party_amount=amount or None, bank_account=bank_account
+	)
 	payment_entry.flags.ignore_mandatory = True
 	payment_entry.reference_no = doc.name
 	payment_entry.posting_date = posting_date or nowdate()
@@ -293,22 +324,17 @@ def make_payment_entry_against_sales_invoice(
 	if mode_of_payment:
 		payment_entry.mode_of_payment = mode_of_payment
 
-	# Split payment: ERPNext gets one Payment Entry, so the whole amount sits on
-	# the first gateway's account. Say so on the entry itself and in Error Log,
-	# because nothing else would reveal it until someone reconciles the accounts.
-	if gateways and len(gateways) > 1:
-		note = (
-			f"Shopify split payment across: {', '.join(gateways)}. "
-			f"The full amount is posted to the account of '{gateways[0]}'. "
-			f"Split it manually across the other gateways' accounts."
-		)
+	# Something about who paid could not be settled (sale_payment.plan). Say so on
+	# the entry itself and in Error Log, because nothing else would reveal it until
+	# someone reconciles the accounts.
+	if note:
 		# `custom_remarks` olmadan bu not kaybolur: ERPNext'in `validate()`
 		# metodu `set_remarks()` calistiriyor ve o, isaret konulmamissa `remarks`
 		# alanini kendi sablonuyla bastan yaziyor. Not yaziliyordu, insert
 		# sirasinda siliniyordu ve kimse fark etmiyordu.
 		payment_entry.custom_remarks = 1
 		payment_entry.remarks = note
-		frappe.log_error(title="Shopify: split payment posted to one account", message=f"{doc.name}: {note}")
+		frappe.log_error(title="Shopify: payment posted to one account, check it", message=f"{doc.name}: {note}")
 
 	payment_entry.insert(ignore_permissions=True)
 	payment_entry.submit()
