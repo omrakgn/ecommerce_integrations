@@ -28,6 +28,7 @@ from ecommerce_integrations.shopify.constants import (
 	UTM_SOURCE_FIELD,
 	UTM_TERM_FIELD,
 )
+from ecommerce_integrations.shopify import line_warehouse
 from ecommerce_integrations.shopify.customer import ShopifyCustomer
 from ecommerce_integrations.shopify.product import create_items_if_not_exist, get_item_code
 from ecommerce_integrations.shopify.storefront import get_storefront
@@ -146,7 +147,7 @@ def create_sales_order(shopify_order, setting, company=None):
 			"delivery_date": getdate(shopify_order.get("created_at")) or nowdate(),
 			"company": setting.company,
 			"cost_center": setting.cost_center,
-			"set_warehouse": setting.warehouse,
+			"set_warehouse": line_warehouse.header_warehouse(items, setting),
 			"po_no": shopify_order.get("name"),
 			"po_date": getdate(shopify_order.get("created_at")) or nowdate(),
 			"selling_price_list": get_dummy_price_list(),
@@ -269,7 +270,8 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 					"delivery_date": delivery_date,
 					"qty": qty,
 					"stock_uom": shopify_item.get("uom") or "Nos",
-					"warehouse": setting.warehouse,
+					# The item's own warehouse when it is kept apart (line_warehouse).
+					"warehouse": line_warehouse.for_item(item_code, setting),
 					"cost_center": setting.cost_center,
 					ORDER_ITEM_DISCOUNT_FIELD: discount_amount / qty,
 				}
